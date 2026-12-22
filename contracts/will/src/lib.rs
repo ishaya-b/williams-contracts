@@ -120,6 +120,8 @@ mod reentrancy_test;
 /// per-token breakdowns (see event_snapshot_test module docs).
 #[cfg(test)]
 mod event_snapshot_test;
+#[cfg(test)]
+mod issue_470_471_472_473_test;
 
 /// Regression coverage for triggered-will lifecycle bookkeeping.
 #[cfg(test)]
@@ -428,6 +430,8 @@ mod issue_57_58_59_60_test;
 mod migrate_will_test;
 #[cfg(test)]
 mod issue_110_test;
+#[cfg(test)]
+mod issues_460_461_462_463_test;
 
 #[cfg(test)]
 mod issue_101_test;
@@ -534,7 +538,7 @@ pub use storage::GuardianVoteRecord;
 pub use types::{
     Allocation, Beneficiary, FailedPayoutRequest, Guardian, GuardianConsent, GuardianSpec,
     GuardianVoteReason, HashedBeneficiary, OwnerStats, ProtocolStats, ProtocolStatsAudit,
-    TokenLockedBalance, Will, WillPage, WillStatus, WillStatusTransition,
+    ProtocolStatsChunk, TokenLockedBalance, Will, WillPage, WillStatus, WillStatusTransition,
 };
 
 /// Semantic version of the contract logic, encoded as
@@ -3467,6 +3471,20 @@ impl WillContract {
         storage::recompute_protocol_stats_chunk(&env, start_id, batch_size)
     }
 
+    /// Recomputes a bounded chunk of protocol statistics with an explicit
+    /// snapshot boundary (`last_id`) and mutation epoch (`stats_epoch`) (#462).
+    ///
+    /// Clients paginating across multiple chunks can compare `(last_id, stats_epoch)`
+    /// against the first chunk to detect intervening will creations, updates, or
+    /// archivals.
+    pub fn recompute_protocol_stats_chunk_snapshot(
+        env: Env,
+        start_id: u64,
+        batch_size: u32,
+    ) -> Result<ProtocolStatsChunk, WillError> {
+        storage::recompute_protocol_stats_chunk_snapshot(&env, start_id, batch_size)
+    }
+
     /// Returns the list of will ids currently in `Triggered` status.
     /// Returns a page of the will ids currently in `Triggered` status.
     ///
@@ -3499,6 +3517,16 @@ impl WillContract {
     /// for the full bounding strategy.
     pub fn get_triggered_wills(env: Env, cursor: Option<u64>, limit: u32) -> Vec<u64> {
         storage::get_triggered_wills_page(&env, cursor, limit)
+    }
+
+    /// Resolves the canonical portfolio discovery address for `owner` (#461).
+    ///
+    /// Returns `owner` unchanged when no portfolio migration alias is
+    /// recorded, or follows the recorded `OwnerDiscoveryAlias` chain to the
+    /// current destination address so new clients can query the active
+    /// portfolio without replaying historical migration events.
+    pub fn get_discovery_owner(env: Env, owner: Address) -> Address {
+        storage::discovery_owner(&env, &owner)
     }
 
     /// Returns a page of wills owned by `owner`.
@@ -3847,6 +3875,27 @@ impl WillContract {
             });
         }
         wills
+    }
+
+    /// Returns the number of wills in which `beneficiary` is currently indexed (#470).
+    ///
+    /// Matches the total count of wills returned by a complete page traversal
+    /// of [`Self::get_wills_by_beneficiary`], without loading or returning the
+    /// full `Will` records.
+    pub fn get_beneficiary_will_count(env: Env, beneficiary: Address) -> u32 {
+        storage::get_beneficiary_wills_count(&env, &beneficiary)
+    }
+
+    /// Returns the discovery index utilization (`used`, `available`, `capacity`)
+    /// for `owner`'s `OwnerWills` index (#471).
+    pub fn get_owner_index_utilization(env: Env, owner: Address) -> IndexUtilization {
+        storage::get_owner_index_utilization(&env, &owner)
+    }
+
+    /// Returns the discovery index utilization (`used`, `available`, `capacity`)
+    /// for `beneficiary`'s `BeneficiaryWills` index (#471).
+    pub fn get_beneficiary_index_util(env: Env, beneficiary: Address) -> IndexUtilization {
+        storage::get_beneficiary_index_utilization(&env, &beneficiary)
     }
 
     /// Fetches a caller-chosen set of wills by their ids in a single call.
@@ -5439,6 +5488,17 @@ impl WillContract {
         storage::paginate_history(&env, will_id, cursor, limit)
     }
 
+    /// Returns up to `limit` compact transition headers (`seq`, `from_status`,
+    /// `to_status`) for `will_id` after the exclusive u64 sequence cursor (#472).
+    pub fn get_will_history_headers_page(
+        env: Env,
+        will_id: u64,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> Vec<WillStatusTransitionHeader> {
+        storage::paginate_history_headers(&env, will_id, cursor, limit)
+    }
+
     /// Returns the retained-history bounds for `will_id` (#304).
     ///
     /// Clients paging the audit trail with [`Self::get_will_history_page`] or
@@ -6325,7 +6385,6 @@ impl WillContract {
         let unclaimed_bps = unclaimed_hashed_bps(&will.hashed_beneficiaries) as i128;
         let mut transfer_plan: Vec<(Address, i128)> = Vec::new(&env);
         let mut updated_balances: Map<Address, i128> = Map::new(&env);
-        let mut primary_share: i128 = 0;
         for (token_addr, total) in will.balances.iter() {
             let share = if total == 0 || hb.percentage == 0 {
                 0
@@ -6339,9 +6398,6 @@ impl WillContract {
                 // token (#497) -- otherwise a secondary token's locked total
                 // would stay inflated forever after a hashed-beneficiary claim.
                 storage::adjust_locked_value(&env, &token_addr, -share);
-            }
-            if token_addr == will.token {
-                primary_share = share;
             }
             updated_balances.set(token_addr, total - share);
         }
@@ -6382,20 +6438,23 @@ impl WillContract {
         // `redirect_failed_payout`) instead, exactly as `distribute` does for
         // visible beneficiaries (#18, #459).
         let contract_address = env.current_contract_address();
-        for (token_addr, share) in transfer_plan.iter() {
-            if share > 0 {
-                pay_or_record_failure(
-                    &env,
-                    &token_addr,
-                    &contract_address,
-                    &claimant,
-                    share,
-                    will_id,
-                );
+        if transfer_plan.is_empty() {
+            events::hashed_claimed(&env, will_id, &will.token, &claimant, 0);
+        } else {
+            for (token_addr, share) in transfer_plan.iter() {
+                if share > 0 {
+                    pay_or_record_failure(
+                        &env,
+                        &token_addr,
+                        &contract_address,
+                        &claimant,
+                        share,
+                        will_id,
+                    );
+                    events::hashed_claimed(&env, will_id, &token_addr, &claimant, share);
+                }
             }
         }
-
-        events::hashed_claimed(&env, will_id, &claimant, primary_share);
     }
 }
 
